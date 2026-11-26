@@ -31,6 +31,11 @@ type ImageReviewProps = {
   onToggle: () => void;
 };
 
+/** Finds a finished picture again: its length and its last characters are plenty to tell pictures apart. */
+function beforeKey(b64: string): string {
+  return `${b64.length}:${b64.slice(-48)}`;
+}
+
 export function ImageReview({ images, aspectRatio, isOpen, onToggle }: ImageReviewProps) {
   const savedDensity = parseReviewDensity(
     useSyncExternalStore(
@@ -107,9 +112,51 @@ export function ImageReview({ images, aspectRatio, isOpen, onToggle }: ImageRevi
   const swipeStartY = useRef<number | null>(null);
   const swipeCurrentY = useRef<number | null>(null);
 
+  const activeAfterB64 = activeReviewIndex !== null ? images[activeReviewIndex]?.b64_json ?? null : null;
+
+  // "Before" pictures made from finished ones, kept for this visit and found again by the finished picture.
+  const [befores, setBefores] = useState<Record<string, string>>({});
+  const [showBefore, setShowBefore] = useState(false);
+  const [makingBefore, setMakingBefore] = useState<string | null>(null);
+  const [beforeError, setBeforeError] = useState("");
+  const activeKey = activeAfterB64 ? beforeKey(activeAfterB64) : null;
+  const activeBeforeB64 = activeKey ? befores[activeKey] ?? null : null;
+  const isMakingActive = activeKey !== null && makingBefore === activeKey;
+
+  async function makeBefore() {
+    if (!activeAfterB64 || !activeKey || makingBefore) {
+      return;
+    }
+
+    const key = activeKey;
+
+    setMakingBefore(key);
+    setBeforeError("");
+
+    try {
+      const response = await fetch("/before", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image: activeAfterB64, aspectRatio }),
+      });
+      const result = (await response.json()) as { b64_json?: string; error?: string };
+
+      if (!response.ok || !result.b64_json) {
+        throw new Error(result.error || "The before image could not be made");
+      }
+
+      setBefores((current) => ({ ...current, [key]: result.b64_json as string }));
+      setShowBefore(true);
+    } catch (error) {
+      setBeforeError(error instanceof Error ? error.message : "The before image could not be made");
+    } finally {
+      setMakingBefore(null);
+    }
+  }
+
   const activeReviewImageSrc =
-    activeReviewIndex !== null && images[activeReviewIndex]?.b64_json
-      ? `data:image/png;base64,${images[activeReviewIndex].b64_json}`
+    activeReviewIndex !== null && activeAfterB64
+      ? `data:image/png;base64,${showBefore && activeBeforeB64 ? activeBeforeB64 : activeAfterB64}`
       : null;
 
   const reviewImagePositionLabel =
@@ -119,6 +166,8 @@ export function ImageReview({ images, aspectRatio, isOpen, onToggle }: ImageRevi
 
   const closeReviewModal = useCallback(() => {
     setActiveReviewIndex(null);
+    setShowBefore(false);
+    setBeforeError("");
   }, []);
 
   const goToPreviousReviewImage = useCallback(() => {
@@ -126,6 +175,8 @@ export function ImageReview({ images, aspectRatio, isOpen, onToggle }: ImageRevi
       return;
     }
 
+    setShowBefore(false);
+    setBeforeError("");
     setActiveReviewIndex((previous) => {
       if (previous === null) {
         return 0;
@@ -140,6 +191,8 @@ export function ImageReview({ images, aspectRatio, isOpen, onToggle }: ImageRevi
       return;
     }
 
+    setShowBefore(false);
+    setBeforeError("");
     setActiveReviewIndex((previous) => {
       if (previous === null) {
         return 0;
@@ -266,7 +319,11 @@ export function ImageReview({ images, aspectRatio, isOpen, onToggle }: ImageRevi
                   aria-label={`View image ${i + 1} of ${images.length}`}
                   className="relative block w-full overflow-hidden rounded-[10px] border border-[#262B36] text-left [contain-intrinsic-size:auto_200px] [content-visibility:auto] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#4F8CFF]"
                   style={isLarge ? undefined : { aspectRatio: thumbnailAspect(aspectRatio) }}
-                  onClick={() => setActiveReviewIndex(i)}
+                  onClick={() => {
+                    setShowBefore(false);
+                    setBeforeError("");
+                    setActiveReviewIndex(i);
+                  }}
                 >
                   {isLarge ? (
                     <Image
@@ -377,6 +434,65 @@ export function ImageReview({ images, aspectRatio, isOpen, onToggle }: ImageRevi
               sizes="100vw"
               className="object-contain"
             />
+          </div>
+
+          <div
+            className="absolute bottom-14 left-1/2 z-20 flex -translate-x-1/2 flex-wrap items-center justify-center gap-2 rounded-[10px] border border-[#262B36] bg-[#171A21]/90 px-3 py-2 text-xs text-[#F5F7FA]"
+            onClick={(event) => event.stopPropagation()}
+          >
+            {activeBeforeB64 ? (
+              <>
+                {(["Before", "After"] as const).map((label) => {
+                  const selected = (label === "Before") === showBefore;
+
+                  return (
+                    <button
+                      key={label}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => setShowBefore(label === "Before")}
+                      className={`rounded-full border px-3 py-1 font-semibold ${
+                        selected ? "border-[#4F8CFF] bg-[#4F8CFF] text-[#0F1115]" : "border-[#262B36] text-[#F5F7FA]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+                <a
+                  className="rounded-full border border-[#262B36] px-3 py-1 hover:bg-[#1D2230]"
+                  href={`data:image/png;base64,${activeBeforeB64}`}
+                  download={`before-${activeReviewIndex !== null ? activeReviewIndex + 1 : 1}.png`}
+                >
+                  Save before
+                </a>
+                <a
+                  className="rounded-full border border-[#262B36] px-3 py-1 hover:bg-[#1D2230]"
+                  href={`data:image/png;base64,${activeAfterB64}`}
+                  download={`after-${activeReviewIndex !== null ? activeReviewIndex + 1 : 1}.png`}
+                >
+                  Save after
+                </a>
+                <button
+                  type="button"
+                  disabled={isMakingActive}
+                  onClick={makeBefore}
+                  className="rounded-full border border-[#262B36] px-3 py-1 hover:bg-[#1D2230] disabled:opacity-60"
+                >
+                  {isMakingActive ? "Making…" : "Make a new before"}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={isMakingActive}
+                onClick={makeBefore}
+                className="rounded-full border border-[#4F8CFF] bg-[#4F8CFF] px-3 py-1 font-semibold text-[#0F1115] disabled:opacity-60"
+              >
+                {isMakingActive ? "Making the before image… about a minute" : "Make before image"}
+              </button>
+            )}
+            {beforeError ? <span className="w-full text-center text-[#FF8A8A]">{beforeError}</span> : null}
           </div>
 
           <p className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 rounded-[10px] border border-[#262B36] bg-[#171A21]/80 px-3 py-1 text-xs text-[#98A2B3]">
