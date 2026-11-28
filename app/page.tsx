@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useState } from "react";
+import Link from "next/link";
 import { AppHeader } from "@/components/streamline/AppHeader";
 import { DetailsSection } from "@/components/streamline/DetailsSection";
 import { AccessorySection } from "@/components/streamline/AccessorySection";
@@ -123,6 +124,10 @@ export default function Home() {
         <div className="space-y-4">
           <RedesignPhoto isOpen={isRedesignOpen} onToggle={() => setIsRedesignOpen((open) => !open)} />
           <div hidden={isRedesignOpen} className="space-y-4">
+          <div className="rounded-[20px] border border-[#262B36] bg-[#171A21] p-4 text-sm">
+            <Link href="/additional-options" className="font-medium text-[#8DB6FF] underline">Open additional-options generator</Link>
+            <p className="mt-1 text-[#98A2B3]">Use the other generator&apos;s room and finish options separately.</p>
+          </div>
           <RoomSection
             setup={setup}
             update={update}

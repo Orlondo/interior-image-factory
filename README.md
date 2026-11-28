@@ -16,6 +16,10 @@ bun dev
 
 Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
 
+The **Additional-options generator** link opens the separately maintained generator
+with its own room and finish controls. It uses its own generation endpoint; its
+settings and results are separate from the main generator and Redesign My Photo.
+
 ## Redesign My Photo
 
 Set `OPENAI_API_KEY` in `.env.local`, then open **Redesign My Photo** on the home page.
