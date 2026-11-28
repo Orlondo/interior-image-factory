@@ -16,6 +16,47 @@ bun dev
 
 Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
 
+## Redesign My Photo
+
+Set `OPENAI_API_KEY` in `.env.local`, then open **Redesign My Photo** on the home page.
+Upload a JPG or PNG (up to 10 MB), type or choose a design style, add optional notes,
+and select **Redesign my photo**. Each request creates one redesign. Compare the original with the result and download
+the redesign as a PNG. The photo and notes are sent to OpenAI for processing.
+The model is instructed to preserve the room's layout, openings and viewpoint, but
+its output may still differ from the original; review it before presenting it to clients.
+
+Choose a room type and finish options, or enter custom finish descriptions. Check
+**Keep as is** to ask the model not to change an item; these choices take priority
+over the style, inspiration photo, and **Anything else** instructions. An optional
+JPG or PNG inspiration photo guides the look, not the room layout. After generating,
+use **Tweak this** to edit the latest redesign; a tweak can explicitly change a
+previously preserved finish. Each tweak creates a new single image, and the original
+remains beside it. Both photos and the instructions are sent to OpenAI.
+
+Save named presets to reuse room, style, finish and text choices in the same browser.
+Presets are stored locally, not synced, and do not include either photo or a generated
+image. Deleting browser storage removes them.
+
+Use the microphone beside **Anything else** or **Tweak this** to dictate text.
+Allow microphone access, speak, and press the button again to stop; recordings stop
+automatically after two minutes. Audio is sent to OpenAI for transcription using
+`gpt-4o-mini-transcribe` and may incur API charges. Review and edit the appended
+text before generating. Microphone access requires a supported browser and HTTPS
+or localhost; closing the redesign panel cancels an active recording.
+
+After generating a redesign, use **Mark Up** to paint editable areas, then place
+numbered pins inside the paint and write or dictate a note for each one. The brush
+size, eraser, undo and clear controls let you refine the selection. **Apply changes**
+sends the current redesign, a mask and the pin notes to OpenAI, shows before and
+after, and makes the result available for another round. Unpainted pixels are
+copied from the previous image exactly; the model may interpret the painted area
+and notes imperfectly. The app requests high quality and, when supported, high
+input fidelity. Image-edit requests can incur API charges.
+
+Redesigns use `gpt-image-1` where available. If OpenAI reports that model does
+not exist for image edits, the app retries with `gpt-image-2` and displays the
+model used; pricing can differ. Other failures are not retried with another model.
+
 You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.

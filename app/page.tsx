@@ -13,6 +13,7 @@ import { ImageReview } from "@/components/streamline/ImageReview";
 import { LookSection } from "@/components/streamline/LookSection";
 import { OutputSection } from "@/components/streamline/OutputSection";
 import { RoomSection } from "@/components/streamline/RoomSection";
+import { RedesignPhoto } from "@/components/streamline/RedesignPhoto";
 import { SECONDARY_BUTTON_CLASS } from "@/components/streamline/fields";
 import { SetupsRow } from "@/components/streamline/SetupsRow";
 import { sumCounts } from "@/lib/roomMix";
@@ -36,6 +37,7 @@ import { useSavedItems } from "@/lib/useSavedItems";
 export default function Home() {
   const [setup, setSetup] = useState<Setup>(DEFAULT_SETUP);
   const [isCustomizeOpen, setIsCustomizeOpen] = useState(false);
+  const [isRedesignOpen, setIsRedesignOpen] = useState(false);
   const sections = useSectionState();
   const generation = useGeneration();
   const savedLooks = useSavedItems<SavedLook>(SAVED_LOOKS_KEY, parseSavedLooks);
@@ -85,7 +87,7 @@ export default function Home() {
   return (
     <>
       <AppHeader
-        secondRow={
+        secondRow={!isRedesignOpen ? (
           <SetupsRow
             savedSetups={savedSetups.items}
             onSave={saveSetup}
@@ -93,8 +95,8 @@ export default function Home() {
             onDelete={(id) => savedSetups.save(savedSetups.items.filter((item) => item.id !== id))}
             onReset={() => setSetup(DEFAULT_SETUP)}
           />
-        }
-        actions={
+        ) : undefined}
+        actions={!isRedesignOpen ? (
           <>
             <button
               type="button"
@@ -115,10 +117,12 @@ export default function Home() {
               <span className="hidden sm:inline">Collapse all</span>
             </button>
           </>
-        }
+        ) : undefined}
       />
       <main className="mx-auto w-full max-w-7xl overflow-x-hidden px-4 py-6 text-[#F5F7FA] sm:px-6 lg:px-10">
         <div className="space-y-4">
+          <RedesignPhoto isOpen={isRedesignOpen} onToggle={() => setIsRedesignOpen((open) => !open)} />
+          <div hidden={isRedesignOpen} className="space-y-4">
           <RoomSection
             setup={setup}
             update={update}
@@ -177,6 +181,7 @@ export default function Home() {
             isOpen={sections.state.results}
             onToggle={() => sections.toggle("results")}
           />
+          </div>
         </div>
       </main>
     </>
