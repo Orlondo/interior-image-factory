@@ -28,6 +28,8 @@ import {
   walls,
 } from "@/lib/additionalOptions/combinations";
 import { buildPrompt } from "@/lib/additionalOptions/promptBuilder";
+import { canRetryRateLimit, runPrompts, toImageError, type ImageError } from "@/lib/additionalOptions/imageRun";
+import { RUN_CONTENT_TYPE, type RunEvent } from "@/lib/additionalOptions/runEvents";
 
 const OUTPUT_DIR = path.join(process.cwd(), "output");
 const DEFAULT_MAX_PROMPTS = 12;
@@ -46,11 +48,6 @@ type ImageData = {
 
 type ImagesResponse = {
   data?: ImageData[];
-};
-
-type PromptError = Error & {
-  prompt?: string;
-  status?: number;
 };
 
 const FILE_SIZE_TO_QUALITY: Record<FileSizeOption, "low" | "medium" | "high"> = {
@@ -98,13 +95,6 @@ function extractErrorMessage(error: unknown): string {
     : "";
 }
 
-function isRateLimitError(error: unknown): boolean {
-  return typeof error === "object" &&
-    error !== null &&
-    "status" in error &&
-    (error as { status?: unknown }).status === 429;
-}
-
 function getRetryDelayMs(error: unknown): number {
   const message = extractErrorMessage(error);
   const match = message.match(/try again in\s*(\d+)s/i);
@@ -122,9 +112,22 @@ function getRetryDelayMs(error: unknown): number {
   return (seconds + 1) * 1000;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+/** Waits, but gives up at once when the person cancels. */
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -134,7 +137,8 @@ async function generateWithRateLimitRetry(
     prompt: string;
     quality: "low" | "medium" | "high";
     size: `${number}x${number}` | "1024x1024" | "1536x1024" | "1024x1536";
-  }
+  },
+  signal: AbortSignal
 ): Promise<ImagesResponse> {
   for (let attempt = 0; attempt <= MAX_RATE_LIMIT_RETRIES; attempt += 1) {
     try {
@@ -163,11 +167,14 @@ async function generateWithRateLimitRetry(
 
       if (!response.ok) {
         let message = `OpenAI request failed with status ${response.status}`;
+        let code: string | undefined;
 
         try {
           const parsed = JSON.parse(responseBody) as {
-            error?: { message?: string };
+            error?: { message?: string; code?: string | null };
           };
+
+          code = parsed.error?.code ?? undefined;
 
           if (parsed.error?.message) {
             message = parsed.error.message;
@@ -178,8 +185,9 @@ async function generateWithRateLimitRetry(
           }
         }
 
-        const error = new Error(message) as Error & { status?: number };
+        const error: ImageError = new Error(message);
         error.status = response.status;
+        error.code = code;
         throw error;
       }
 
@@ -187,14 +195,14 @@ async function generateWithRateLimitRetry(
 
       return parsed;
     } catch (error) {
-      const canRetry = isRateLimitError(error) && attempt < MAX_RATE_LIMIT_RETRIES;
+      const canRetry = canRetryRateLimit(toImageError(error)) && attempt < MAX_RATE_LIMIT_RETRIES;
 
       if (!canRetry) {
         throw error;
       }
 
       const retryDelayMs = getRetryDelayMs(error);
-      await sleep(retryDelayMs);
+      await sleep(retryDelayMs, signal);
     }
   }
 
@@ -205,7 +213,8 @@ async function generateImageWithFallback(
   prompt: string,
   quality: "low" | "medium" | "high",
   size: `${number}x${number}`,
-  fallbackSize: "1024x1024" | "1536x1024" | "1024x1536"
+  fallbackSize: "1024x1024" | "1536x1024" | "1024x1536",
+  signal: AbortSignal
 ): Promise<ImagesResponse> {
   try {
     const primaryResponse = await generateWithRateLimitRetry({
@@ -213,14 +222,14 @@ async function generateImageWithFallback(
       prompt,
       quality,
       size,
-    });
+    }, signal);
 
     return primaryResponse;
   } catch (error) {
     const message = extractErrorMessage(error).toLowerCase();
     const shouldFallback = message.includes("model") || message.includes("size");
 
-    if (!shouldFallback) {
+    if (!shouldFallback || signal.aborted) {
       throw error;
     }
 
@@ -229,7 +238,7 @@ async function generateImageWithFallback(
       prompt,
       quality,
       size: fallbackSize,
-    });
+    }, signal);
 
     return fallbackResponse;
   }
@@ -915,75 +924,67 @@ export async function POST(request: Request) {
       addPrompt(prompt);
     }
 
-    const results: ImagesResponse[] = [];
+    if (!process.env.OPENAI_API_KEY) {
+      return NextResponse.json({ error: "OPENAI_API_KEY is not set" }, { status: 500 });
+    }
 
     await mkdir(OUTPUT_DIR, { recursive: true });
 
-    const generationRunId = Date.now();
+    const runId = Date.now();
+    // Cancel reaches the server as a dropped request, or as a cancelled response stream.
+    const stop = new AbortController();
+    const signal = AbortSignal.any([request.signal, stop.signal]);
+    const encoder = new TextEncoder();
 
-    for (let i = 0; i < prompts.length; i += CONCURRENCY) {
-      const batch = prompts.slice(i, i + CONCURRENCY);
-
-      // Enrich per-prompt errors so we can log which prompt caused a safety rejection
-      const batchPromises = batch.map((prompt) =>
-        generateImageWithFallback(prompt, quality, size, fallbackSize).catch((err) => {
-          const e: PromptError = err instanceof Error ? err : new Error(String(err));
-          // attach the prompt for context
-          e.prompt = prompt;
-          throw e;
-        })
-      );
-
-      try {
-        const batchResults = await Promise.all(batchPromises);
-        results.push(...batchResults);
-      } catch (err) {
-        // If the API rejected a prompt (safety system), log the prompt and the error
-        const error: PromptError = err instanceof Error ? err : new Error(String(err));
-        const offendingPrompt = error.prompt ?? "<unknown prompt>";
-        const timestamp = new Date().toISOString();
-        const logContent = `Time: ${timestamp}\nError: ${error.message}\nPrompt:\n${offendingPrompt}\n\nStack:\n${error.stack ?? "<no stack>"}\n`;
-        const logName = `failed-prompt-${generationRunId}.txt`;
-        const logPath = path.join(OUTPUT_DIR, logName);
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const emit = (event: RunEvent) => {
+          if (signal.aborted) return;
+          try {
+            controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+          } catch {
+            // The browser has gone; images are still saved to disk.
+            stop.abort();
+          }
+        };
 
         try {
-          await writeFile(logPath, logContent, { encoding: "utf8" });
-        } catch (writeErr) {
-          console.error("Failed to write failed-prompt log:", writeErr);
+          await runPrompts({
+            prompts,
+            concurrency: CONCURRENCY,
+            signal,
+            emit,
+            generate: async (prompt) => {
+              const result = await generateImageWithFallback(prompt, quality, size, fallbackSize, signal);
+              const b64 = result.data?.find((image) => image.b64_json)?.b64_json;
+              if (!b64) throw new Error("OpenAI returned no image");
+              return b64;
+            },
+            save: (index, b64) =>
+              writeFile(path.join(OUTPUT_DIR, `generated-${runId}-${index}-0.png`), Buffer.from(b64, "base64")),
+            onFailure: (index, prompt, error) => {
+              console.error(`Image ${index + 1} failed:`, error.message);
+              return writeFile(
+                path.join(OUTPUT_DIR, `failed-prompt-${runId}-${index}.txt`),
+                `Time: ${new Date().toISOString()}\nError: ${error.message}\nPrompt:\n${prompt}\n\nStack:\n${error.stack ?? "<no stack>"}\n`,
+                "utf8"
+              );
+            },
+          });
+          if (!signal.aborted) controller.close();
+        } catch (error) {
+          console.error("Image generation failed:", error);
+          if (!signal.aborted) controller.error(error);
         }
+      },
+      cancel() {
+        stop.abort();
+      },
+    });
 
-        // If the error contains a request id, include it in the client-facing message
-        const match = /req_[0-9a-fA-F]+/i.exec(error.message);
-        const requestId = match ? match[0] : undefined;
-
-        const clientMessage = requestId
-          ? `Image generation blocked by safety filter (request id: ${requestId}). The exact prompt has been saved to ${logName}.`
-          : `Image generation failed: ${error.message}. The exact prompt has been saved to ${logName}.`;
-
-        const clientError = new Error(clientMessage) as Error & { status?: number };
-        clientError.status = error.status ?? 500;
-        throw clientError;
-      }
-    }
-
-    const runId = generationRunId;
-
-    await Promise.all(
-      results.flatMap((result, resultIndex) =>
-        (result.data ?? []).flatMap((image, imageIndex) => {
-          if (!image.b64_json) {
-            return [];
-          }
-
-          const fileName = `generated-${runId}-${resultIndex}-${imageIndex}.png`;
-          const filePath = path.join(OUTPUT_DIR, fileName);
-
-          return [writeFile(filePath, Buffer.from(image.b64_json, "base64"))];
-        })
-      )
-    );
-
-    return NextResponse.json(results);
+    return new Response(stream, {
+      headers: { "Content-Type": `${RUN_CONTENT_TYPE}; charset=utf-8`, "Cache-Control": "no-store" },
+    });
   } catch (error) {
     const status =
       typeof error === "object" &&

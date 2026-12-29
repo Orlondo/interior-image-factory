@@ -30,18 +30,31 @@ import {
   wallPaintColors,
   walls,
 } from "@/lib/additionalOptions/combinations";
+import {
+  describeDone,
+  describeInterrupted,
+  describeProgress,
+  readRunEvents,
+  RUN_CONTENT_TYPE,
+  type DoneEvent,
+  type RunStatus,
+} from "@/lib/additionalOptions/runEvents";
 
 type GeneratedImage = {
-  b64_json?: string | null;
+  index: number;
+  b64_json: string;
 };
 
 type FileSizeOption = "small" | "medium" | "large";
 type AspectRatioOption = "1:1" | "4:5" | "9:16" | "16:9";
 type CharacterIntensityOption = "subtle" | "balanced" | "bold";
 
-type GenerateResponse = Array<{
-  data?: GeneratedImage[];
-}>;
+const STATUS_TONES: Record<RunStatus["tone"], string> = {
+  info: "border-slate-300 bg-slate-50 text-slate-800",
+  success: "border-green-600 bg-green-50 text-green-900",
+  warning: "border-amber-500 bg-amber-50 text-amber-950",
+  error: "border-red-600 bg-red-50 text-red-900",
+};
 
 export default function Home() {
   const [images, setImages] = useState<GeneratedImage[]>([]);
@@ -131,6 +144,7 @@ export default function Home() {
   const [maxImages, setMaxImages] = useState(12);
   const effectiveCustomRequestCount = Math.min(customRequestCount, maxImages);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [runStatus, setRunStatus] = useState<RunStatus | null>(null);
   const [fullscreenImage, setFullscreenImage] = useState<string | null>(null);
   const generateAbortController = useRef<AbortController | null>(null);
   const swipeStartY = useRef<number | null>(null);
@@ -656,7 +670,15 @@ export default function Home() {
     const controller = new AbortController();
     generateAbortController.current = controller;
 
+    let total = 0;
+    let ready = 0;
+    let failed = 0;
+    let unsaved = 0;
+    let firstError: string | null = null;
+    const finish: { event: DoneEvent | null } = { event: null };
+
     setIsGenerating(true);
+    setRunStatus({ tone: "info", message: "Sending request..." });
 
     try {
       const payloadCabinetColor = selectedCabinetColors.includes("none")
@@ -711,58 +733,55 @@ export default function Home() {
       });
 
       const contentType = response.headers.get("content-type") ?? "";
-      const rawBody = await response.text();
 
-      let payload: unknown = null;
+      if (!response.ok || !response.body || !contentType.includes(RUN_CONTENT_TYPE)) {
+        const payload = (await response.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(payload?.error ?? `Image generation failed (status ${response.status}).`);
+      }
 
-      if (contentType.includes("application/json")) {
-        try {
-          payload = JSON.parse(rawBody);
-        } catch {
-          payload = null;
+      await readRunEvents(response.body, (event) => {
+        if (controller.signal.aborted) return;
+
+        if (event.type === "start") {
+          total = event.total;
+          setImages([]);
+        } else if (event.type === "image") {
+          ready += 1;
+          if (!event.saved) unsaved += 1;
+          const image = { index: event.index, b64_json: event.b64_json };
+          setImages((previous) => [...previous, image].sort((left, right) => left.index - right.index));
+        } else if (event.type === "failed") {
+          failed += 1;
+          firstError ??= event.message;
+        } else {
+          finish.event = event;
+          return;
         }
-      }
+        setRunStatus(describeProgress(ready, total, failed));
+      });
 
-      if (!contentType.includes("application/json")) {
-        console.error("/generate returned non-JSON response", {
-          status: response.status,
-          contentType,
-          bodyPreview: rawBody.slice(0, 300),
-        });
-        setImages([]);
-        return;
-      }
-
-      if (!response.ok) {
-        const message =
-          typeof payload === "object" &&
-          payload !== null &&
-          "error" in payload &&
-          typeof (payload as { error?: unknown }).error === "string"
-            ? (payload as { error: string }).error
-            : "Image generation failed";
-
-        console.error(message);
-        setImages([]);
-        return;
-      }
-
-      const data: GenerateResponse = Array.isArray(payload) ? payload : [];
-
-      setImages(data.flatMap((item) => item.data ?? []));
+      setRunStatus(
+        finish.event
+          ? describeDone(finish.event, firstError, unsaved)
+          : describeInterrupted(ready, total, controller.signal.aborted)
+      );
     } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") {
+      if (controller.signal.aborted) {
+        setRunStatus(describeInterrupted(ready, total, true));
         return;
       }
 
       console.error("Request failed:", error);
-      setImages([]);
+      setRunStatus(
+        total > 0
+          ? describeInterrupted(ready, total, false)
+          : { tone: "error", message: error instanceof Error ? error.message : "Image generation failed." }
+      );
     } finally {
       if (generateAbortController.current === controller) {
         generateAbortController.current = null;
+        setIsGenerating(false);
       }
-
-      setIsGenerating(false);
     }
   }
 
@@ -778,20 +797,22 @@ export default function Home() {
         <p className="mt-1 text-sm text-slate-600">This separate generator preserves the original additional room and finish controls.</p>
       </div>
       <div className="flex flex-wrap items-end gap-4">
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Room type</legend>
-          <div className="flex flex-col gap-1 min-w-[220px]">
-            <label className="inline-flex items-center gap-2 text-sm">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[220px]">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allRoomsSelected}
                 onChange={toggleAllRooms}
               />
               All room types
             </label>
-            <label className="inline-flex items-center gap-2 text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedRooms.length === 0}
                 onChange={() => setSelectedRooms([])}
               />
@@ -802,9 +823,10 @@ export default function Home() {
                 Main rooms
               </div>
               {standardRooms.map((room) => (
-                <label key={room} className="inline-flex items-center gap-2 text-sm">
+                <label key={room} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedRooms.includes(room)}
                     onChange={() => toggleRoom(room)}
                   />
@@ -817,9 +839,10 @@ export default function Home() {
                 Basement
               </div>
               {basementRooms.map((room) => (
-                <label key={room} className="inline-flex items-center gap-2 text-sm">
+                <label key={room} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedRooms.includes(room)}
                     onChange={() => toggleRoom(room)}
                   />
@@ -832,9 +855,10 @@ export default function Home() {
                 In-home theater
               </div>
               {homeTheaterRooms.map((room) => (
-                <label key={room} className="inline-flex items-center gap-2 text-sm">
+                <label key={room} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedRooms.includes(room)}
                     onChange={() => toggleRoom(room)}
                   />
@@ -845,29 +869,32 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Basement features</legend>
-          <div className="flex flex-col gap-1 min-w-[220px] text-sm">
-            <label className="inline-flex items-center gap-2">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[220px] text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allBasementFeaturesSelected}
                 onChange={toggleAllBasementFeatures}
               />
               All basement features
             </label>
-            <label className="inline-flex items-center gap-2">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedBasementFeatures.length === 0}
                 onChange={() => setSelectedBasementFeatures([])}
               />
               None
             </label>
             {basementFeatures.map((feature) => (
-              <label key={feature} className="inline-flex items-center gap-2">
+              <label key={feature} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedBasementFeatures.includes(feature)}
                   onChange={() => toggleBasementFeature(feature)}
                 />
@@ -877,29 +904,32 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">In-home theater features</legend>
-          <div className="flex flex-col gap-1 min-w-[220px] text-sm">
-            <label className="inline-flex items-center gap-2">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[220px] text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allHomeTheaterFeaturesSelected}
                 onChange={toggleAllHomeTheaterFeatures}
               />
               All theater features
             </label>
-            <label className="inline-flex items-center gap-2">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedHomeTheaterFeatures.length === 0}
                 onChange={() => setSelectedHomeTheaterFeatures([])}
               />
               None
             </label>
             {homeTheaterFeatures.map((feature) => (
-              <label key={feature} className="inline-flex items-center gap-2">
+              <label key={feature} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedHomeTheaterFeatures.includes(feature)}
                   onChange={() => toggleHomeTheaterFeature(feature)}
                 />
@@ -909,29 +939,32 @@ export default function Home() {
           </div>
         </fieldset>
 
-          <fieldset className="border rounded px-3 py-2">
+          <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
             <legend className="text-sm px-1">Pantry features</legend>
-            <div className="flex flex-col gap-1 min-w-[220px] text-sm">
-              <label className="inline-flex items-center gap-2">
+            <div className="flex flex-col gap-1 w-full sm:min-w-[220px] text-sm">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={allPantryFeaturesSelected}
                   onChange={toggleAllPantryFeatures}
                 />
                 All pantry features
               </label>
-              <label className="inline-flex items-center gap-2">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedPantryFeatures.length === 0}
                   onChange={() => setSelectedPantryFeatures([])}
                 />
                 None
               </label>
               {pantryFeatures.map((feature) => (
-                <label key={feature} className="inline-flex items-center gap-2">
+                <label key={feature} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedPantryFeatures.includes(feature)}
                     onChange={() => togglePantryFeature(feature)}
                   />
@@ -941,29 +974,32 @@ export default function Home() {
             </div>
           </fieldset>
 
-          <fieldset className="border rounded px-3 py-2">
+          <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
             <legend className="text-sm px-1">Home office features</legend>
-            <div className="flex flex-col gap-1 min-w-[220px] text-sm">
-              <label className="inline-flex items-center gap-2">
+            <div className="flex flex-col gap-1 w-full sm:min-w-[220px] text-sm">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={allHomeOfficeFeaturesSelected}
                   onChange={toggleAllHomeOfficeFeatures}
                 />
                 All home office features
               </label>
-              <label className="inline-flex items-center gap-2">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedHomeOfficeFeatures.length === 0}
                   onChange={() => setSelectedHomeOfficeFeatures([])}
                 />
                 None
               </label>
               {homeOfficeFeatures.map((feature) => (
-                <label key={feature} className="inline-flex items-center gap-2">
+                <label key={feature} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedHomeOfficeFeatures.includes(feature)}
                     onChange={() => toggleHomeOfficeFeature(feature)}
                   />
@@ -973,29 +1009,32 @@ export default function Home() {
             </div>
           </fieldset>
 
-          <fieldset className="border rounded px-3 py-2">
+          <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
             <legend className="text-sm px-1">Laundry room features</legend>
-            <div className="flex flex-col gap-1 min-w-[220px] text-sm">
-              <label className="inline-flex items-center gap-2">
+            <div className="flex flex-col gap-1 w-full sm:min-w-[220px] text-sm">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={allLaundryRoomFeaturesSelected}
                   onChange={toggleAllLaundryRoomFeatures}
                 />
                 All laundry features
               </label>
-              <label className="inline-flex items-center gap-2">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedLaundryRoomFeatures.length === 0}
                   onChange={() => setSelectedLaundryRoomFeatures([])}
                 />
                 None
               </label>
               {laundryRoomFeatures.map((feature) => (
-                <label key={feature} className="inline-flex items-center gap-2">
+                <label key={feature} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedLaundryRoomFeatures.includes(feature)}
                     onChange={() => toggleLaundryRoomFeature(feature)}
                   />
@@ -1005,29 +1044,32 @@ export default function Home() {
             </div>
           </fieldset>
 
-          <fieldset className="border rounded px-3 py-2">
+          <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
             <legend className="text-sm px-1">Mud room features</legend>
-            <div className="flex flex-col gap-1 min-w-[220px] text-sm">
-              <label className="inline-flex items-center gap-2">
+            <div className="flex flex-col gap-1 w-full sm:min-w-[220px] text-sm">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={allMudRoomFeaturesSelected}
                   onChange={toggleAllMudRoomFeatures}
                 />
                 All mud room features
               </label>
-              <label className="inline-flex items-center gap-2">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedMudRoomFeatures.length === 0}
                   onChange={() => setSelectedMudRoomFeatures([])}
                 />
                 None
               </label>
               {mudRoomFeatures.map((feature) => (
-                <label key={feature} className="inline-flex items-center gap-2">
+                <label key={feature} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedMudRoomFeatures.includes(feature)}
                     onChange={() => toggleMudRoomFeature(feature)}
                   />
@@ -1037,29 +1079,32 @@ export default function Home() {
             </div>
           </fieldset>
 
-          <fieldset className="border rounded px-3 py-2">
+          <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
             <legend className="text-sm px-1">Walk-in closet features</legend>
-            <div className="flex flex-col gap-1 min-w-[220px] text-sm">
-              <label className="inline-flex items-center gap-2">
+            <div className="flex flex-col gap-1 w-full sm:min-w-[220px] text-sm">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={allWalkInClosetFeaturesSelected}
                   onChange={toggleAllWalkInClosetFeatures}
                 />
                 All walk-in closet features
               </label>
-              <label className="inline-flex items-center gap-2">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedWalkInClosetFeatures.length === 0}
                   onChange={() => setSelectedWalkInClosetFeatures([])}
                 />
                 None
               </label>
               {walkInClosetFeatures.map((feature) => (
-                <label key={feature} className="inline-flex items-center gap-2">
+                <label key={feature} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedWalkInClosetFeatures.includes(feature)}
                     onChange={() => toggleWalkInClosetFeature(feature)}
                   />
@@ -1069,29 +1114,32 @@ export default function Home() {
             </div>
           </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Home bar features</legend>
-          <div className="flex flex-col gap-1 min-w-[220px] text-sm">
-            <label className="inline-flex items-center gap-2">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[220px] text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allHomeBarFeaturesSelected}
                 onChange={toggleAllHomeBarFeatures}
               />
               All bar features
             </label>
-            <label className="inline-flex items-center gap-2">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedHomeBarFeatures.length === 0}
                 onChange={() => setSelectedHomeBarFeatures([])}
               />
               None
             </label>
             {homeBarFeatures.map((feature) => (
-              <label key={feature} className="inline-flex items-center gap-2">
+              <label key={feature} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedHomeBarFeatures.includes(feature)}
                   onChange={() => toggleHomeBarFeature(feature)}
                 />
@@ -1101,29 +1149,32 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Home gym features</legend>
-          <div className="flex flex-col gap-1 min-w-[220px] text-sm">
-            <label className="inline-flex items-center gap-2">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[220px] text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allHomeGymFeaturesSelected}
                 onChange={toggleAllHomeGymFeatures}
               />
               All gym features
             </label>
-            <label className="inline-flex items-center gap-2">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedHomeGymFeatures.length === 0}
                 onChange={() => setSelectedHomeGymFeatures([])}
               />
               None
             </label>
             {homeGymFeatures.map((feature) => (
-              <label key={feature} className="inline-flex items-center gap-2">
+              <label key={feature} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedHomeGymFeatures.includes(feature)}
                   onChange={() => toggleHomeGymFeature(feature)}
                 />
@@ -1133,10 +1184,10 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">House level</legend>
-          <div className="flex flex-col gap-2 min-w-[220px] text-sm">
-            <label className="inline-flex items-center gap-2">
+          <div className="flex flex-col gap-2 w-full sm:min-w-[220px] text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="radio"
                 name="house-level"
@@ -1145,7 +1196,7 @@ export default function Home() {
               />
               Builder grade
             </label>
-            <label className="inline-flex items-center gap-2">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="radio"
                 name="house-level"
@@ -1154,7 +1205,7 @@ export default function Home() {
               />
               Mid-level
             </label>
-            <label className="inline-flex items-center gap-2">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="radio"
                 name="house-level"
@@ -1166,10 +1217,10 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Character intensity</legend>
-          <div className="flex flex-col gap-2 min-w-[220px] text-sm">
-            <label className="inline-flex items-center gap-2">
+          <div className="flex flex-col gap-2 w-full sm:min-w-[220px] text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="radio"
                 name="character-intensity"
@@ -1181,7 +1232,7 @@ export default function Home() {
                 Editorial calm
               </span>
             </label>
-            <label className="inline-flex items-center gap-2">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="radio"
                 name="character-intensity"
@@ -1193,7 +1244,7 @@ export default function Home() {
                 Designer lived-in
               </span>
             </label>
-            <label className="inline-flex items-center gap-2">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
               <input
                 type="radio"
                 name="character-intensity"
@@ -1211,20 +1262,22 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Wall type</legend>
-          <div className="flex flex-col gap-1 min-w-[220px]">
-            <label className="inline-flex items-center gap-2 text-sm">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[220px]">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allWallsSelected}
                 onChange={toggleAllWalls}
               />
               All wall types
             </label>
-            <label className="inline-flex items-center gap-2 text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedWalls.length === 0}
                 onChange={() => setSelectedWalls([])}
               />
@@ -1235,9 +1288,10 @@ export default function Home() {
 
               return (
                 <div key={wallType} className="flex flex-col gap-1">
-                  <label className="inline-flex items-center gap-2 text-sm">
+                  <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                     <input
                       type="checkbox"
+                      className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                       checked={isSelected}
                       onChange={() => toggleWall(wallType)}
                     />
@@ -1249,26 +1303,29 @@ export default function Home() {
             {selectedWalls.length > 0 ? (
               <div className="ml-0 flex flex-col gap-2 rounded border border-slate-200 bg-slate-50 p-3 text-sm">
                 <div className="font-medium">Wall paint colors</div>
-                <label className="inline-flex items-center gap-2">
+                <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedWallPaintColors.length === wallPaintColors.length}
                     onChange={toggleAllWallPaintColors}
                   />
                   All paint colors
                 </label>
-                <label className="inline-flex items-center gap-2">
+                <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedWallPaintColors.length === 0}
                     onChange={() => setSelectedWallPaintColors([])}
                   />
                   None
                 </label>
                 {wallPaintColors.map((color) => (
-                  <label key={color} className="inline-flex items-center gap-2">
+                  <label key={color} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                     <input
                       type="checkbox"
+                      className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                       checked={selectedWallPaintColors.includes(color)}
                       onChange={() => toggleWallPaintColor(color)}
                     />
@@ -1284,29 +1341,32 @@ export default function Home() {
             ) : null}
           </div>
         </fieldset>
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Kitchen cabinetry</legend>
-          <div className="flex flex-col gap-3 min-w-[220px]">
-            <label className="inline-flex items-center gap-2 text-sm">
+          <div className="flex flex-col gap-3 w-full sm:min-w-[220px]">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allCabinetStylesSelected}
                 onChange={toggleAllCabinetStyles}
               />
               All cabinet styles
             </label>
-            <label className="inline-flex items-center gap-2 text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedCabinetStyles.length === 0}
                 onChange={() => setSelectedCabinetStyles([])}
               />
               None
             </label>
             {cabinetStyles.map((style) => (
-              <label key={style} className="inline-flex items-center gap-2 text-sm">
+              <label key={style} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedCabinetStyles.includes(style)}
                   onChange={() => toggleCabinetStyle(style)}
                 />
@@ -1316,18 +1376,20 @@ export default function Home() {
 
             <label className="text-sm font-medium">Cabinet color</label>
             <div className="ml-0 flex flex-col gap-1 rounded border border-slate-200 bg-slate-50 p-2 text-sm">
-              <label className="inline-flex items-center gap-2">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedCabinetColors.includes("none")}
                   onChange={() => toggleCabinetColor("none")}
                 />
                 None
               </label>
               {cabinetColors.map((color) => (
-                <label key={color} className="inline-flex items-center gap-2">
+                <label key={color} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedCabinetColors.includes(color)}
                     onChange={() => toggleCabinetColor(color)}
                   />
@@ -1338,18 +1400,20 @@ export default function Home() {
 
             <label className="text-sm font-medium">Cabinet finish</label>
             <div className="ml-0 flex flex-col gap-1 rounded border border-slate-200 bg-slate-50 p-2 text-sm">
-              <label className="inline-flex items-center gap-2">
+              <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedCabinetFinishes.includes("none")}
                   onChange={() => toggleCabinetFinish("none")}
                 />
                 None
               </label>
               {cabinetFinishes.map((finish) => (
-                <label key={finish} className="inline-flex items-center gap-2">
+                <label key={finish} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2">
                   <input
                     type="checkbox"
+                    className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                     checked={selectedCabinetFinishes.includes(finish)}
                     onChange={() => toggleCabinetFinish(finish)}
                   />
@@ -1360,29 +1424,32 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Ceiling type</legend>
-          <div className="flex flex-col gap-1 min-w-[220px]">
-            <label className="inline-flex items-center gap-2 text-sm">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[220px]">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allCeilingsSelected}
                 onChange={toggleAllCeilings}
               />
               All ceiling types
             </label>
-            <label className="inline-flex items-center gap-2 text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedCeilings.length === 0}
                 onChange={() => setSelectedCeilings([])}
               />
               None
             </label>
             {ceilings.map((ceilingType) => (
-              <label key={ceilingType} className="inline-flex items-center gap-2 text-sm">
+              <label key={ceilingType} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedCeilings.includes(ceilingType)}
                   onChange={() => toggleCeiling(ceilingType)}
                 />
@@ -1392,20 +1459,22 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Accent wall</legend>
-          <div className="flex flex-col gap-1 min-w-[260px]">
-            <label className="inline-flex items-center gap-2 text-sm">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[260px]">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allAccentWallsSelected}
                 onChange={toggleAllAccentWalls}
               />
               All accent wall options
             </label>
-            <label className="inline-flex items-center gap-2 text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedAccentWalls.length === 0}
                 onChange={() => setSelectedAccentWalls([])}
               />
@@ -1414,10 +1483,11 @@ export default function Home() {
             {accentWalls.map((accentWallType) => (
               <label
                 key={accentWallType}
-                className="inline-flex items-center gap-2 text-sm"
+                className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm"
               >
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedAccentWalls.includes(accentWallType)}
                   onChange={() => toggleAccentWall(accentWallType)}
                 />
@@ -1427,29 +1497,32 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Ceiling lights</legend>
-          <div className="flex flex-col gap-1 min-w-[220px]">
-            <label className="inline-flex items-center gap-2 text-sm">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[220px]">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allCeilingLightsSelected}
                 onChange={toggleAllCeilingLights}
               />
               All ceiling lights
             </label>
-            <label className="inline-flex items-center gap-2 text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedCeilingLights.length === 0}
                 onChange={() => setSelectedCeilingLights([])}
               />
               None
             </label>
             {ceilingLights.map((lightType) => (
-              <label key={lightType} className="inline-flex items-center gap-2 text-sm">
+              <label key={lightType} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedCeilingLights.includes(lightType)}
                   onChange={() => toggleCeilingLight(lightType)}
                 />
@@ -1459,29 +1532,32 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Doorways</legend>
-          <div className="flex flex-col gap-1 min-w-[260px]">
-            <label className="inline-flex items-center gap-2 text-sm">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[260px]">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allDoorwaysSelected}
                 onChange={toggleAllDoorways}
               />
               All doorway options
             </label>
-            <label className="inline-flex items-center gap-2 text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedDoorways.length === 0}
                 onChange={() => setSelectedDoorways([])}
               />
               None
             </label>
             {doorways.map((doorwayType) => (
-              <label key={doorwayType} className="inline-flex items-center gap-2 text-sm">
+              <label key={doorwayType} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedDoorways.includes(doorwayType)}
                   onChange={() => toggleDoorway(doorwayType)}
                 />
@@ -1491,29 +1567,32 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Stairways</legend>
-          <div className="flex flex-col gap-1 min-w-[280px]">
-            <label className="inline-flex items-center gap-2 text-sm">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[280px]">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allStairwaysSelected}
                 onChange={toggleAllStairways}
               />
               All stairway options
             </label>
-            <label className="inline-flex items-center gap-2 text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedStairways.length === 0}
                 onChange={() => setSelectedStairways([])}
               />
               None
             </label>
             {stairways.map((stairwayType) => (
-              <label key={stairwayType} className="inline-flex items-center gap-2 text-sm">
+              <label key={stairwayType} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedStairways.includes(stairwayType)}
                   onChange={() => toggleStairway(stairwayType)}
                 />
@@ -1523,20 +1602,22 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Accessories</legend>
-          <div className="flex flex-col gap-1 min-w-[320px]">
-            <label className="inline-flex items-center gap-2 text-sm">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[320px]">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allAccessoriesSelected}
                 onChange={toggleAllAccessories}
               />
               All accessory options
             </label>
-            <label className="inline-flex items-center gap-2 text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedAccessories.length === 0}
                 onChange={() => setSelectedAccessories([])}
               />
@@ -1548,9 +1629,10 @@ export default function Home() {
               return (
                 <div key={accessoryType} className="flex flex-col gap-1">
                   <div className="flex items-center gap-2">
-                    <label className="inline-flex items-center gap-2 text-sm">
+                    <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                       <input
                         type="checkbox"
+                        className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                         checked={isSelected}
                         onChange={() => toggleAccessory(accessoryType)}
                       />
@@ -1560,7 +1642,7 @@ export default function Home() {
                       <button
                         type="button"
                         onClick={() => toggleAccessoryExpand(accessoryType)}
-                        className="ml-2 rounded border px-2 py-0.5 text-xs"
+                        className="ml-2 min-h-11 rounded border px-3 py-0.5 text-xs sm:min-h-0 sm:px-2"
                       >
                         {accessoryExpanded[accessoryType] ? "Close" : "Edit"}
                       </button>
@@ -1574,7 +1656,7 @@ export default function Home() {
                         updateAccessoryNote(accessoryType, event.target.value)
                       }
                       placeholder="Color / style notes for this item"
-                      className="ml-6 w-full h-24 rounded border border-slate-300 bg-white px-2 py-1 text-sm text-slate-900"
+                      className="ml-9 w-[calc(100%-2.25rem)] h-24 rounded border border-slate-300 bg-white px-2 py-1 text-sm text-slate-900"
                     />
                   ) : isSelected ? (
                     <input
@@ -1584,7 +1666,7 @@ export default function Home() {
                         updateAccessoryNote(accessoryType, event.target.value)
                       }
                       placeholder="Color / style (e.g. deep navy)"
-                      className="ml-6 w-48 rounded border border-slate-300 bg-white px-2 py-1 text-sm text-slate-900"
+                      className="ml-9 w-48 rounded border border-slate-300 bg-white px-2 py-1 text-sm text-slate-900"
                     />
                   ) : null}
                 </div>
@@ -1593,29 +1675,32 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Room dividers</legend>
-          <div className="flex flex-col gap-1 min-w-[340px]">
-            <label className="inline-flex items-center gap-2 text-sm">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[340px]">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allRoomDividersSelected}
                 onChange={toggleAllRoomDividers}
               />
               All room divider options
             </label>
-            <label className="inline-flex items-center gap-2 text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedRoomDividers.length === 0}
                 onChange={() => setSelectedRoomDividers([])}
               />
               None
             </label>
             {roomDividers.map((roomDividerType) => (
-              <label key={roomDividerType} className="inline-flex items-center gap-2 text-sm">
+              <label key={roomDividerType} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedRoomDividers.includes(roomDividerType)}
                   onChange={() => toggleRoomDivider(roomDividerType)}
                 />
@@ -1625,29 +1710,32 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto">
           <legend className="text-sm px-1">Fireplaces</legend>
-          <div className="flex flex-col gap-1 min-w-[340px]">
-            <label className="inline-flex items-center gap-2 text-sm">
+          <div className="flex flex-col gap-1 w-full sm:min-w-[340px]">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={allFireplacesSelected}
                 onChange={toggleAllFireplaces}
               />
               All fireplace options
             </label>
-            <label className="inline-flex items-center gap-2 text-sm">
+            <label className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
               <input
                 type="checkbox"
+                className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                 checked={selectedFireplaces.length === 0}
                 onChange={() => setSelectedFireplaces([])}
               />
               None
             </label>
             {fireplaces.map((fireplaceType) => (
-              <label key={fireplaceType} className="inline-flex items-center gap-2 text-sm">
+              <label key={fireplaceType} className="flex min-h-11 items-center gap-3 sm:min-h-0 sm:gap-2 text-sm">
                 <input
                   type="checkbox"
+                  className="h-6 w-6 shrink-0 sm:h-4 sm:w-4"
                   checked={selectedFireplaces.includes(fireplaceType)}
                   onChange={() => toggleFireplace(fireplaceType)}
                 />
@@ -1657,7 +1745,7 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <fieldset className="border rounded px-3 py-2 min-w-[280px]">
+        <fieldset className="w-full border rounded px-3 py-2 sm:w-auto w-full sm:min-w-[280px]">
           <legend className="text-sm px-1">Backyard type</legend>
           <div className="flex flex-col gap-2">
             <button
@@ -1692,7 +1780,7 @@ export default function Home() {
           </div>
         </fieldset>
 
-        <label className="flex flex-col gap-2 min-w-[320px]">
+        <label className="flex flex-col gap-2 w-full sm:min-w-[320px]">
           <span className="text-sm">Specific request</span>
           <textarea
             className="border rounded px-3 py-2 text-sm"
@@ -1795,32 +1883,45 @@ export default function Home() {
             <option value={24}>24</option>
           </select>
         </label>
-
-        <button
-          onClick={generate}
-          disabled={isGenerating}
-          className="bg-black text-white px-4 py-2 disabled:opacity-50"
-        >
-          {isGenerating ? "Generating..." : "Generate"}
-        </button>
-
-        <button
-          type="button"
-          onClick={cancelGenerate}
-          disabled={!isGenerating}
-          className="border border-red-500 text-red-600 px-4 py-2 disabled:opacity-50"
-        >
-          Cancel
-        </button>
       </div>
 
-      <div className="grid grid-cols-3 gap-4 mt-10">
-        {images.map((img, i) => {
+      {/* Pinned to the bottom, so progress, errors and Cancel stay in view above this long page. */}
+      <div className="sticky bottom-0 z-20 -mx-4 mt-6 border-t border-slate-300 bg-white px-4 py-3 sm:-mx-10 sm:px-10">
+        <div role="status">
+          {runStatus ? (
+            <p className={`mb-3 max-h-32 overflow-y-auto break-words rounded border px-3 py-2 text-sm ${STATUS_TONES[runStatus.tone]}`}>
+              {runStatus.message}
+            </p>
+          ) : null}
+        </div>
+        <div className="flex gap-3">
+          <button
+            type="button"
+            onClick={generate}
+            disabled={isGenerating}
+            className="min-h-11 flex-1 bg-black px-4 py-2 text-white disabled:opacity-50 sm:flex-none"
+          >
+            {isGenerating ? "Generating..." : "Generate"}
+          </button>
+
+          <button
+            type="button"
+            onClick={cancelGenerate}
+            disabled={!isGenerating}
+            className="min-h-11 flex-1 border border-red-600 px-4 py-2 text-red-700 disabled:opacity-50 sm:flex-none"
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+
+      <div className="mt-10 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {images.map((img) => {
           const imageSrc = `data:image/png;base64,${img.b64_json}`;
 
           return (
             <button
-              key={i}
+              key={img.index}
               type="button"
               className="block w-full text-left"
               onClick={() => setFullscreenImage(imageSrc)}
