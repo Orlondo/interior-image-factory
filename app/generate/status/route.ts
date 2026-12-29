@@ -19,6 +19,7 @@ export async function GET(request: Request) {
       outputFileId: batch.output_file_id ?? null,
     });
   } catch (error) {
+    console.error("Batch status request failed", error);
     const status =
       typeof error === "object" &&
       error !== null &&

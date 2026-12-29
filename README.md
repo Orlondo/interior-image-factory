@@ -79,3 +79,11 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+
+### Recovering large batches
+
+The Batch Manager lists OpenAI batches from `output/batches/*/batch.json`. A polling or download error does not resubmit the original generation. Temporary connection failures retry after 5, 10, 20, 40 and 60 seconds; after that, use **Resume / retrieve** on the existing batch. **Pause monitoring** stops the local polling loop without cancelling the remote batch. After restarting the app, the same batch appears in history. Saved results can be viewed without calling OpenAI.
+
+For a terminal batch with missing images, retrieve its available results first. **Retry missing** asks before creating a new, potentially billable batch with only the missing original requests; it needs the original input file to remain available from OpenAI. The retry is a separate batch and does not overwrite the original. An uncertain retry submission is blocked from automatic resubmission to avoid duplicate charges; check the OpenAI dashboard before proceeding. No generation request itself is automatically retried by the recovery workflow.
+
+Run `npm run test:batch-recovery` for recovery and manifest unit tests.

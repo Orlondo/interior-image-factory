@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { abortableSleep, getBatchJson, isTerminalBatch, retryBatchRequest } from "./batchPolling";
 import { LAST_HOUSE_VIEW_KEY } from "./houseProfile";
 import { writeLocalStore } from "./localStore";
 import { buildGeneratePayload, type Setup } from "./setup";
@@ -16,7 +17,8 @@ export type GenerationUiState =
   | "generating"
   | "complete"
   | "error"
-  | "cancelled";
+  | "cancelled"
+  | "interrupted";
 
 type GenerateResponse = Array<{
   data?: GeneratedImage[];
@@ -42,17 +44,8 @@ type BatchResultResponse = {
   batchId: string;
   status: string;
   results: GenerateResponse;
+  requestedImages?: number;
 };
-
-type ErrorResponse = {
-  error?: string;
-};
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
 
 export function useGeneration() {
   const [images, setImages] = useState<GeneratedImage[]>([]);
@@ -63,12 +56,15 @@ export function useGeneration() {
   const activeRequestControllerRef = useRef<AbortController | null>(null);
   const cancelRequestedRef = useRef(false);
   const activeBatchIdRef = useRef<string | null>(null);
+  const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
 
   async function generate(setup: Setup) {
+    if (activeRequestControllerRef.current) return;
     const controller = new AbortController();
     activeRequestControllerRef.current = controller;
     cancelRequestedRef.current = false;
     activeBatchIdRef.current = null;
+    setActiveBatchId(null);
     setIsGenerating(true);
     setGenerationUiState("preparing");
     setGenerationProgress(null);
@@ -163,134 +159,107 @@ export function useGeneration() {
         return;
       }
 
-      activeBatchIdRef.current = batchSubmit.batchId;
+      await monitorBatch(batchSubmit.batchId, controller.signal);
+    } catch (error) {
+      handleFailure(error);
+    } finally {
+      finishMonitoring();
+    }
+  }
 
-      setGenerationUiState("generating");
-      setGenerationProgress(null);
-      setGenerationStatusMessage(`Generating images. Batch ${batchSubmit.batchId} submitted.`);
+  function handleFailure(error: unknown) {
+    const batchId = activeBatchIdRef.current;
+    const message = error instanceof Error ? error.message : "Request failed";
+    if (cancelRequestedRef.current) {
+      setGenerationUiState(batchId ? "interrupted" : "cancelled");
+      setGenerationStatusMessage(batchId ? "Cancellation requested. Check Batch Manager for the actual status." : "Generation cancelled.");
+    } else if (batchId) {
+      setGenerationUiState("interrupted");
+      setGenerationStatusMessage(`Batch ${batchId}: ${message}. Resume in Batch Manager; do not resubmit.`);
+    } else {
+      setGenerationUiState("error");
+      setGenerationStatusMessage(message);
+    }
+    setGenerationProgress(null);
+    console.error("Request failed:", error);
+  }
 
+  function finishMonitoring() {
+    setIsGenerating(false);
+    activeRequestControllerRef.current = null;
+    activeBatchIdRef.current = null;
+    setActiveBatchId(null);
+    cancelRequestedRef.current = false;
+  }
+
+  async function monitorBatch(batchId: string, signal: AbortSignal, saved = false) {
+    activeBatchIdRef.current = batchId;
+    setActiveBatchId(batchId);
+    setGenerationUiState("generating");
+    setGenerationProgress(null);
+    setGenerationStatusMessage(`Checking batch ${batchId}...`);
+    const onRetry = (attempt: number, delay: number) =>
+      setGenerationStatusMessage(`Connection interrupted. Retry ${attempt}/5 in ${delay / 1000}s. Your batch is saved.`);
+    const query = `batchId=${encodeURIComponent(batchId)}`;
+    let terminalStatus = "completed";
+    if (!saved) {
       while (true) {
-        if (cancelRequestedRef.current) {
-          throw new Error("Generation cancelled by user");
-        }
-
-        await sleep(5000);
-
-        if (cancelRequestedRef.current) {
-          throw new Error("Generation cancelled by user");
-        }
-
-        const statusResponse = await fetch(
-          `/generate/status?batchId=${encodeURIComponent(batchSubmit.batchId)}`,
-          { signal: controller.signal }
+        const status = await retryBatchRequest(
+          () => getBatchJson<BatchStatusResponse>(`/generate/status?${query}`, signal),
+          signal, onRetry
         );
-
-        const statusPayload = (await statusResponse.json()) as
-          | BatchStatusResponse
-          | ErrorResponse;
-
-        if (!statusResponse.ok) {
-          const errorMessage =
-            typeof statusPayload === "object" &&
-            statusPayload !== null &&
-            "error" in statusPayload &&
-            typeof (statusPayload as { error?: unknown }).error === "string"
-              ? (statusPayload as { error: string }).error
-              : "Failed to check batch status";
-
-          throw new Error(errorMessage);
-        }
-
-        if (!("batchId" in statusPayload) || !("status" in statusPayload)) {
+        if (status.batchId !== batchId || typeof status.status !== "string") {
           throw new Error("Invalid batch status response");
         }
-
-        const requestCounts = statusPayload.requestCounts ?? null;
-
-        if (requestCounts?.total) {
-          const completed = requestCounts.completed ?? 0;
-          const failed = requestCounts.failed ?? 0;
-          const processed = completed + failed;
-
-          setGenerationProgress(
-            Math.max(0, Math.min(100, Math.round((processed / requestCounts.total) * 100)))
-          );
-
-          setGenerationStatusMessage(
-            `Generating images... ${processed} of ${requestCounts.total} batch requests finished.`
-          );
+        const counts = status.requestCounts;
+        if (counts?.total) {
+          const processed = (counts.completed ?? 0) + (counts.failed ?? 0);
+          setGenerationProgress(Math.min(100, Math.round(processed / counts.total * 100)));
+          setGenerationStatusMessage(`Generating images... ${processed} of ${counts.total} batch requests finished.`);
         } else {
-          setGenerationProgress(null);
-          setGenerationStatusMessage("Generating images...");
+          setGenerationStatusMessage(`Batch status: ${status.status}`);
         }
-
-        if (statusPayload.status === "completed") {
+        if (isTerminalBatch(status.status)) {
+          terminalStatus = status.status;
           break;
         }
-
-        if (
-          statusPayload.status === "failed" ||
-          statusPayload.status === "expired" ||
-          statusPayload.status === "cancelled"
-        ) {
-          throw new Error(`Batch ended with status: ${statusPayload.status}`);
-        }
+        await abortableSleep(5000, signal);
       }
-
-      const resultResponse = await fetch(
-        `/generate/result?batchId=${encodeURIComponent(batchSubmit.batchId)}`,
-        { signal: controller.signal }
-      );
-
-      const resultPayload = (await resultResponse.json()) as
-        | BatchResultResponse
-        | ErrorResponse;
-
-      if (!resultResponse.ok) {
-        const errorMessage =
-          typeof resultPayload === "object" &&
-          resultPayload !== null &&
-          "error" in resultPayload &&
-          typeof (resultPayload as { error?: unknown }).error === "string"
-            ? (resultPayload as { error: string }).error
-            : "Failed to fetch batch results";
-
-        throw new Error(errorMessage);
-      }
-
-      if (!("results" in resultPayload) || !Array.isArray(resultPayload.results)) {
-        throw new Error("Invalid batch result response");
-      }
-
-      const flattened = resultPayload.results.flatMap((item: { data?: GeneratedImage[] }) => item.data ?? []);
-      setImages(flattened);
-      setGenerationUiState("complete");
-      setGenerationProgress(100);
-      setGenerationStatusMessage(`Batch complete: ${flattened.length} images loaded.`);
-    } catch (error) {
-      const wasAborted =
-        (error instanceof DOMException && error.name === "AbortError") ||
-        cancelRequestedRef.current;
-
-      if (wasAborted) {
-        setGenerationUiState("cancelled");
-        setGenerationProgress(null);
-        setGenerationStatusMessage("Generation cancelled.");
-      } else {
-        console.error("Request failed:", error);
-        setGenerationUiState("error");
-        setGenerationProgress(null);
-        setGenerationStatusMessage(
-          error instanceof Error ? error.message : "Request failed"
-        );
-        setImages([]);
-      }
-    } finally {
-      setIsGenerating(false);
-      activeRequestControllerRef.current = null;
-      activeBatchIdRef.current = null;
-      cancelRequestedRef.current = false;
     }
+    setGenerationStatusMessage("Retrieving batch images...");
+    const result = await retryBatchRequest(
+      () => getBatchJson<BatchResultResponse>(`/generate/result?${query}`, signal),
+      signal, onRetry
+    );
+    if (!Array.isArray(result.results)) throw new Error("Invalid batch result response");
+    const flattened = result.results.flatMap((item) => item.data ?? []);
+    setImages(flattened);
+    const partial = terminalStatus !== "completed" ||
+      (result.requestedImages !== undefined && flattened.length < result.requestedImages);
+    setGenerationUiState(partial ? "interrupted" : "complete");
+    setGenerationProgress(partial ? null : 100);
+    setGenerationStatusMessage(partial
+      ? `Batch ${terminalStatus}: ${flattened.length} of ${result.requestedImages ?? "requested"} images recovered.`
+      : `Batch complete: ${flattened.length} images loaded.`);
+  }
+
+  async function resumeBatch(batchId: string, saved = false) {
+    if (activeRequestControllerRef.current) return;
+    const controller = new AbortController();
+    activeRequestControllerRef.current = controller;
+    cancelRequestedRef.current = false;
+    setIsGenerating(true);
+    try {
+      await monitorBatch(batchId, controller.signal, saved);
+    } catch (error) {
+      handleFailure(error);
+    } finally {
+      finishMonitoring();
+    }
+  }
+
+  function pauseMonitoring() {
+    if (activeBatchIdRef.current) activeRequestControllerRef.current?.abort();
   }
 
   async function cancelGeneration() {
@@ -329,6 +298,9 @@ export function useGeneration() {
     generationProgress,
     generationStatusMessage,
     generate,
+    resumeBatch,
+    pauseMonitoring,
+    activeBatchId,
     cancelGeneration,
   };
 }

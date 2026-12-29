@@ -18,6 +18,7 @@ const GENERATION_STATE_LABELS: Record<GenerationUiState, string> = {
   complete: "Complete",
   error: "Error",
   cancelled: "Cancelled",
+  interrupted: "Batch needs attention",
 };
 
 type GenerationPanelProps = {
@@ -64,12 +65,12 @@ export function GenerationPanel({
     (isGenerating ||
       generationUiState === "complete" ||
       generationUiState === "error" ||
-      generationUiState === "cancelled");
+      generationUiState === "cancelled" || generationUiState === "interrupted");
 
   const generationIndicatorTone =
     generationUiState === "error"
       ? "border-[#EF4444]/40 bg-[#EF4444]/10 text-[#FCA5A5]"
-      : generationUiState === "cancelled"
+      : (generationUiState === "cancelled" || generationUiState === "interrupted")
         ? "border-[#F59E0B]/40 bg-[#F59E0B]/10 text-[#FCD34D]"
         : generationUiState === "complete"
           ? "border-[#22C55E]/40 bg-[#22C55E]/10 text-[#86EFAC]"
