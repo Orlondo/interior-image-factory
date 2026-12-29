@@ -10,6 +10,7 @@ export type OpenAIBatch = {
   id: string;
   status: string;
   output_file_id?: string | null;
+  input_file_id?: string;
   request_counts?: BatchRequestCounts;
   metadata?: BatchMetadata;
 };

@@ -9,6 +9,7 @@ import { ExteriorSection } from "@/components/streamline/ExteriorSection";
 import { HouseSection } from "@/components/streamline/HouseSection";
 import { RoomDetailsSection } from "@/components/streamline/RoomDetailsSection";
 import { ProductsSection } from "@/components/streamline/ProductsSection";
+import { BatchManager } from "@/components/streamline/BatchManager";
 import { GenerationPanel } from "@/components/streamline/GenerationPanel";
 import { ImageReview } from "@/components/streamline/ImageReview";
 import { LookSection } from "@/components/streamline/LookSection";
@@ -179,6 +180,8 @@ export default function Home() {
             onGenerate={() => generation.generate(setup)}
             onCancel={generation.cancelGeneration}
           />
+
+          <BatchManager busy={generation.isGenerating} activeBatchId={generation.activeBatchId} onResume={generation.resumeBatch} onPause={generation.pauseMonitoring} />
 
           <ImageReview
             images={generation.images}

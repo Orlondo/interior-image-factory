@@ -7,6 +7,8 @@ import {
   writeCompletedBatch,
 } from "@/lib/batchManifest";
 import { fetchBatchStatus, fetchFileContent } from "@/lib/openaiBatch";
+import { isTerminalBatch } from "@/lib/batchPolling";
+import { preserveOriginalManifest, readSavedBatchImages } from "@/lib/batchHistory";
 
 type ImageData = {
   b64_json?: string | null;
@@ -53,9 +55,19 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: "batchId is required" }, { status: 400 });
     }
 
+    if (safeBatchId(batchId) !== batchId) {
+      return NextResponse.json({ error: "Invalid batch ID" }, { status: 400 });
+    }
+    const savedManifest = await readManifest(OUTPUT_DIR, batchId);
+    if (savedManifest?.status === "complete") {
+      return NextResponse.json({
+        batchId, status: "completed", requestedImages: savedManifest.requestedImages,
+        results: await readSavedBatchImages(OUTPUT_DIR, savedManifest),
+      });
+    }
     const batch = await fetchBatchStatus(batchId);
 
-    if (batch.status !== "completed") {
+    if (!isTerminalBatch(batch.status)) {
       return NextResponse.json(
         {
           error: `Batch is not complete yet (status: ${batch.status})`,
@@ -66,10 +78,14 @@ export async function GET(request: Request) {
     }
 
     if (!batch.output_file_id) {
-      return NextResponse.json(
-        { error: "Batch completed but output file is missing" },
-        { status: 500 }
-      );
+      if (batch.status === "completed" || batch.request_counts?.completed !== 0) {
+        return NextResponse.json({ error: "Batch output file is missing" }, { status: 500 });
+      }
+      const pending = savedManifest ?? buildUnknownManifest(batchId, batch.request_counts?.total ?? 0);
+      if (savedManifest) await preserveOriginalManifest(OUTPUT_DIR, pending);
+      await writeCompletedBatch(OUTPUT_DIR, pending, []);
+      return NextResponse.json({ batchId, status: batch.status,
+        requestedImages: pending.requestedImages, results: [] });
     }
 
     const content = await fetchFileContent(batch.output_file_id);
@@ -84,7 +100,7 @@ export async function GET(request: Request) {
         index: getCustomIdIndex(entry.custom_id),
         result:
           entry.response?.status_code === 200 && Array.isArray(entry.response.body?.data)
-            ? ({ data: entry.response.body?.data } as ImagesResponse)
+            ? ({ data: entry.response.body.data.filter((image) => typeof image.b64_json === "string" && image.b64_json.length > 0) } as ImagesResponse)
             : ({ data: [] } as ImagesResponse),
       }))
       .sort((left, right) => left.index - right.index);
@@ -93,7 +109,7 @@ export async function GET(request: Request) {
 
     // Use the details saved when the batch was submitted. Older batches have none.
     const batchFolderId = safeBatchId(batch.id);
-    const savedManifest = await readManifest(OUTPUT_DIR, batchFolderId);
+
     const highestIndex = entries.reduce(
       (highest, entry) =>
         entry.index === Number.MAX_SAFE_INTEGER ? highest : Math.max(highest, entry.index),
@@ -103,7 +119,8 @@ export async function GET(request: Request) {
       savedManifest ?? buildUnknownManifest(batchFolderId, Math.max(highestIndex + 1, 0));
 
     // Fetching the same batch twice must not rewrite a finished folder.
-    if (savedManifest?.status !== "complete") {
+    {
+      if (savedManifest) await preserveOriginalManifest(OUTPUT_DIR, pending);
       await writeCompletedBatch(
         OUTPUT_DIR,
         pending,
@@ -117,6 +134,7 @@ export async function GET(request: Request) {
     return NextResponse.json({
       batchId: batch.id,
       status: batch.status,
+      requestedImages: pending.requestedImages,
       results: parsedResults,
     });
   } catch (error) {
